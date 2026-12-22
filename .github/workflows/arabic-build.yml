@@ -48,6 +48,11 @@ jobs:
       - name: Typecheck tui
         run: bun run --cwd packages/tui typecheck
 
+      # Upstream's build now requires a prebuilt Rune Web bundle
+      # (packages/desktop/target/web, built by the separate Rust/WASM
+      # build-web job in release.yml) and fails without one. The Arabic exe
+      # is a terminal tool (TUI/run/acp/serve API), so build it headless:
+      # --skip-web-ui embeds an empty app archive instead of the web UI.
       - name: Build windows-x64
         working-directory: packages/cli
         env:
@@ -58,7 +63,7 @@ jobs:
           # Authenticated fetch of the Bun release assets; the unauthenticated
           # GitHub API rate limit on shared runners returns 403 under load.
           GITHUB_TOKEN: ${{ github.token }}
-        run: bun run build && rm -rf dist/.bun
+        run: bun run build --skip-web-ui && rm -rf dist/.bun
 
       - name: Verify binary exists
         run: |
