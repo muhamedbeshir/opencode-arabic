@@ -61,7 +61,7 @@ test("markdown prose paints RTL", async () => {
     () => {
       const renderer = useRenderer()
       const syntaxStyle = SyntaxStyle.fromStyles({ default: { fg: "#ffffff" } }, renderer.nativeScene)
-      return <markdown syntaxStyle={syntaxStyle} content={logical} streaming={false} internalBlockMode="top-level" />
+      return <markdown syntaxStyle={syntaxStyle} content={logical} streaming={false} />
     },
     { width: 32, height: 3, remote: true },
   )
@@ -79,7 +79,6 @@ test("markdown table cells paint RTL", async () => {
           syntaxStyle={syntaxStyle}
           content={table}
           streaming={false}
-          internalBlockMode="top-level"
           tableOptions={{ style: "grid", cellPaddingX: 1 }}
         />
       )
@@ -119,7 +118,6 @@ test("a wrapped RTL cell does not paint over the row border", async () => {
           syntaxStyle={syntaxStyle}
           content={wrapping}
           streaming={false}
-          internalBlockMode="top-level"
           tableOptions={{ style: "grid", cellPaddingX: 1 }}
         />
       )

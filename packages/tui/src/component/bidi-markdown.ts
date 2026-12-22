@@ -1,6 +1,7 @@
 ﻿import {
   CodeRenderable,
   MarkdownRenderable,
+  TextRenderable,
   TextTableRenderable,
   type ChunkRenderContext,
   type OnChunksCallback,
@@ -93,23 +94,46 @@ function ensureChunksWrapped(renderable: CodeRenderable, state: BidiCodeState) {
 }
 
 // 0.6.x paints text through the native scene, which captures each class's
-// prototype.renderSelf at definition time â€” replacing the prototype method is
+// prototype.renderSelf at definition time — replacing the prototype method is
 // therefore ignored (prose rendered in logical order). Markdown builds every
-// prose block through createMarkdownCodeRenderable, which the captured render
-// body dispatches through `this`, so wrapping it and attaching a per-instance
-// paint (own properties ARE honored by the scene) reaches paragraphs, headings,
-// list items, blockquotes and streaming updates alike.
+// prose block through a factory dispatched through `this`, so wrapping it and
+// attaching a per-instance paint (own properties ARE honored by the scene)
+// reaches paragraphs, headings, list items, blockquotes and streaming updates.
+//
+// The factory changed shape across OpenTUI versions:
+//   - <=0.8: createMarkdownCodeRenderable() builds every prose block as a
+//     CodeRenderable.
+//   - 0.9+: the factory is gone. buildDefault(index, current) builds prose
+//     (paragraph/heading/html, incl. list-item and quote children) as a
+//     TextRenderable bound to the native doc, fenced code as a CodeRenderable
+//     with a real filetype (attachBidiCodePaint leaves those on the stock
+//     painter), and tables/quotes/lists as containers. Table cells never pass
+//     through buildDefault; TextTableRenderable paints them (see below).
+// Wrapping the wrong name is silent — stock keeps painting prose in logical
+// order — so the bidi-render test asserts both installs landed.
 export function installBidiCodePaint() {
   if (prototypePatched) return
   prototypePatched = true
   const proto = MarkdownRenderable.prototype as unknown as {
-    createMarkdownCodeRenderable: (...args: unknown[]) => CodeRenderable
+    createMarkdownCodeRenderable?: (...args: unknown[]) => CodeRenderable
+    buildDefault?: (index: number, current: unknown) => unknown
   }
-  const stock = proto.createMarkdownCodeRenderable
-  proto.createMarkdownCodeRenderable = function (...args: unknown[]) {
-    const renderable = stock.apply(this, args)
-    attachBidiCodePaint(renderable)
-    return renderable
+  const stockFactory = proto.createMarkdownCodeRenderable
+  if (stockFactory) {
+    proto.createMarkdownCodeRenderable = function (...args: unknown[]) {
+      const renderable = stockFactory.apply(this, args)
+      attachBidiCodePaint(renderable)
+      return renderable
+    }
+    return
+  }
+  const stockBuildDefault = proto.buildDefault
+  if (!stockBuildDefault) return
+  proto.buildDefault = function (index: number, current: unknown) {
+    const result = stockBuildDefault.call(this, index, current)
+    if (result instanceof TextRenderable) attachBidiTextPaint(result)
+    else if (result instanceof CodeRenderable) attachBidiCodePaint(result)
+    return result
   }
 }
 
@@ -136,11 +160,100 @@ export function attachBidiCodePaint(renderable: CodeRenderable) {
   publishPaintHook(renderable)
 }
 
+// 0.9 prose paint (see installBidiCodePaint). The stock painter for a prose
+// TextRenderable is TextBufferRenderable.renderSelf, promoted through the
+// prototype chain; it is captured here because the native scene dispatches
+// the per-instance override, not the prototype method.
+const stockTextRenderSelf = (
+  TextRenderable.prototype as unknown as {
+    renderSelf: (this: TextRenderable, buffer: OptimizedBuffer) => void
+  }
+).renderSelf
+
+const textPaintAttached = new WeakSet<TextRenderable>()
+
+// Attaches the bidi paint to one markdown prose block (0.9 TextRenderable).
+// The buffer keeps logical styled text exactly as the stock painter leaves
+// it; only the cells painted into the frame are reordered, so selection and
+// copy keep working. Chunk styles are read fresh at paint time because a
+// restyle rewrites them without changing the logical text.
+export function attachBidiTextPaint(renderable: TextRenderable) {
+  if (textPaintAttached.has(renderable)) return
+  textPaintAttached.add(renderable)
+  let cachedSource: string | undefined
+  let cachedWidth = 0
+  let cachedLayout: BidiLayout | undefined
+  const target = renderable as unknown as { renderSelf: (buffer: OptimizedBuffer) => void }
+  target.renderSelf = (buffer: OptimizedBuffer) => {
+    const source = renderable.plainText
+    if (!hasRtl(source) || renderable.width <= 0) {
+      cachedLayout = undefined
+      cachedSource = undefined
+      stockTextRenderSelf.call(renderable, buffer)
+      return
+    }
+    if (!cachedLayout || cachedWidth !== renderable.width || cachedSource !== source) {
+      cachedLayout = layoutBidiText(source, renderable.width)
+      cachedWidth = renderable.width
+      cachedSource = source
+    }
+    paintBidiTextLines(buffer, renderable, cachedLayout)
+  }
+  publishPaintHook(renderable)
+}
+
+function paintBidiTextLines(buffer: OptimizedBuffer, renderable: TextRenderable, layout: BidiLayout) {
+  const source = renderable.plainText
+  const chunks = renderable.chunks
+  const offsets: number[] = []
+  let at = 0
+  for (const chunk of chunks) {
+    offsets.push(at)
+    at += chunk.text.length
+  }
+  const styled: StyledSource | undefined =
+    chunks.length > 0 && at === source.length ? { text: source, chunks, offsets } : undefined
+  const defaultFg = renderable.fg
+  const defaultBg = renderable.bg
+  const defaultAttributes = renderable.attributes
+  const selection = renderable.getSelection()
+  const selectionBg = renderable.selectionBg
+  const selectionFg = renderable.selectionFg
+  const selStart = selection ? widthOffsetToBoundary(layout, selection.start) : -1
+  const selEnd = selection ? widthOffsetToBoundary(layout, selection.end) : -1
+  for (let i = 0; i < layout.lines.length; i++) {
+    const line = layout.lines[i]
+    if (!line) continue
+    const y = renderable.screenY + i
+    if (y < 0 || y >= buffer.height) continue
+    const x0 = line.rtl ? renderable.screenX + renderable.width - line.width : renderable.screenX
+    for (const cell of line.cells) {
+      const x = x0 + cell.col
+      if (x < 0 || x >= buffer.width) continue
+      const glyph = layout.glyphs[cell.glyph]
+      const chunk = styled && glyph ? chunkAt(styled, glyph.charIndex) : undefined
+      const cellFg = chunk?.fg ?? defaultFg
+      const cellBg = chunk?.bg ?? defaultBg
+      const selected = selStart >= 0 && cell.glyph >= selStart && cell.glyph < selEnd
+      const colors = selected ? bidiSelectionColors(cellFg, cellBg, selectionBg, selectionFg) : undefined
+      paintBidiCell(
+        buffer,
+        x,
+        y,
+        cell.char,
+        colors?.fg ?? cellFg,
+        colors?.bg ?? cellBg,
+        chunk?.attributes ?? defaultAttributes,
+      )
+    }
+  }
+}
+
 // 0.7 captures the paint hook on the instance at construction, so an
 // own-property override stays invisible to the scene until the hooks are
 // re-read; 0.6 dispatched own properties directly and has no refreshHooks, so
 // the call is only there when the version provides it.
-function publishPaintHook(renderable: CodeRenderable) {
+function publishPaintHook(renderable: CodeRenderable | TextRenderable) {
   const refresh = (renderable as unknown as { refreshHooks?: () => void }).refreshHooks
   if (typeof refresh !== "function") return
   refresh.call(renderable)
